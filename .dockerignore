@@ -1,0 +1,13 @@
+__pycache__
+*.pyc
+.venv
+venv
+.git
+.pytest_cache
+.mypy_cache
+tests
+README.md
+DESIGN_WRITEUP.md
+sample_audio
+scripts
+.github

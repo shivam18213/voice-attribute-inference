@@ -1,0 +1,24 @@
+services:
+  voice-attribute-api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # "auto" picks CUDA if the container can see a GPU, else CPU.
+      - VOICEATTR_DEVICE=auto
+      - VOICEATTR_LOG_LEVEL=INFO
+    volumes:
+      # Caches the ~1.2GB model download across restarts -- without this,
+      # every `docker compose up` re-downloads the weights from
+      # Hugging Face (the only external dependency; see README).
+      - hf-cache:/root/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+    restart: unless-stopped
+
+volumes:
+  hf-cache:

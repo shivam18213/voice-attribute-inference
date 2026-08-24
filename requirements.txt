@@ -1,0 +1,34 @@
+# Verified against a clean install as of Aug 2026 (see README: Testing &
+# Verification for exact commands used).
+#
+# torch is intentionally NOT listed here -- it's installed separately in
+# the Dockerfile from PyTorch's CPU wheel index, since the right build
+# (CPU/CUDA/ROCm) is hardware-specific. See README for local-dev install.
+
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+python-multipart==0.0.32
+pydantic==2.13.4
+pydantic-settings==2.15.0
+numpy==2.4.4
+librosa==1.0.0
+soundfile==0.14.0
+
+# transformers>=5 changed PreTrainedModel's tied-weights internals in a
+# way that breaks this model's ~2023-era custom-head init_weights()
+# pattern (verified: AttributeError on 'all_tied_weights_keys'). Pin
+# <5 until the model card / audEERING update their reference code.
+transformers==4.46.3
+
+# webrtcvad (unmaintained since ~2018) does `import pkg_resources` at
+# module load time. setuptools is removing pkg_resources upstream
+# (warns "slated for removal as early as 2025-11-30"); pin <81 to keep
+# it available until webrtcvad is replaced or patched.
+setuptools<81
+
+webrtcvad==2.0.10
+prometheus-client==0.21.0
+python-json-logger==2.0.7
+
+pytest==9.1.1
+httpx==0.28.1

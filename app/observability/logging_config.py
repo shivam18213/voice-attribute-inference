@@ -1,0 +1,24 @@
+"""
+Structured (JSON) logging so logs are queryable in any log aggregator
+without parsing free text. Deliberately logs only request metadata --
+never raw audio, decoded PCM, or audio-derived embeddings. See README:
+Privacy & Data Handling.
+"""
+from __future__ import annotations
+
+import logging
+
+from pythonjsonlogger import jsonlogger
+
+
+def configure_logging(level: str = "INFO") -> None:
+    handler = logging.StreamHandler()
+    formatter = jsonlogger.JsonFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    handler.setFormatter(formatter)
+    root = logging.getLogger()
+    root.handlers = [handler]
+    root.setLevel(level)
+
+
+def get_logger(name: str) -> logging.Logger:
+    return logging.getLogger(name)
