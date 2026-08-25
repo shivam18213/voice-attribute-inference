@@ -7,11 +7,17 @@ services:
       # "auto" picks CUDA if the container can see a GPU, else CPU.
       - VOICEATTR_DEVICE=auto
       - VOICEATTR_LOG_LEVEL=INFO
+      # Optional: enables pyannote's higher-accuracy VAD for ambiguous
+      # audio (Tier 2). Leave unset to run without it -- the service
+      # falls back to webrtcvad-only, no error. See README: Quickstart.
+      - VOICEATTR_HF_TOKEN=${VOICEATTR_HF_TOKEN:-}
     volumes:
-      # Caches the ~1.2GB model download across restarts -- without this,
-      # every `docker compose up` re-downloads the weights from
-      # Hugging Face (the only external dependency; see README).
+      # Caches model downloads across restarts (primary model, plus
+      # SpeechBrain/Whisper/pyannote if enabled -- several GB combined).
+      # Without this, every `docker compose up` re-downloads everything.
       - hf-cache:/root/.cache/huggingface
+      - whisper-cache:/root/.cache/whisper
+      - speechbrain-cache:/app/pretrained_models
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
       interval: 30s
@@ -22,3 +28,5 @@ services:
 
 volumes:
   hf-cache:
+  whisper-cache:
+  speechbrain-cache:

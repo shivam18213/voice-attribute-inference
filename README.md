@@ -20,33 +20,53 @@ POST /analyze
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
     A["Client: HTTP POST /analyze<br/>or WebSocket /ws/analyze"] --> B[FastAPI ingress]
     B --> C{Content-Type}
     C -->|multipart or raw bytes| D["ffmpeg pipe decode<br/>-> 16kHz mono float32"]
     C -->|WS PCM / mu-law chunks| E["Streaming buffer<br/>+ codec decode"]
-    D --> F["Quality gate<br/>VAD + SNR + clipping"]
+    D --> F["Tier 1: webrtcvad + SNR<br/>+ clipping (always, ~ms)"]
     E --> F
-    F -->|insufficient| G["Return unknown/unknown<br/>audio_quality=insufficient"]
-    F -->|good / degraded| H{Primary model loaded?}
-    H -->|yes| I[wav2vec2 age/gender model]
-    H -->|no / error| J[Acoustic heuristic fallback]
-    I --> K["Confidence calibration<br/>+ quality discount"]
-    J --> K
-    K --> L[JSON response]
-    G --> L
+    F -->|good| K
+    F -->|insufficient| G["Return unknown/unknown"]
+    F -->|degraded, ambiguous| T2
+
+    subgraph T2 ["Tier 2: only for ambiguous audio"]
+        direction TB
+        P["pyannote VAD re-check<br/>(if HF token configured)"] --> S
+        S["SpeechBrain MetricGAN+<br/>denoise + re-check"] --> W
+        W["whisper-tiny<br/>no-speech tie-break"]
+    end
+    T2 -->|resolved good/insufficient/degraded| K
+
+    K{Primary model loaded?}
+    K -->|yes| I["wav2vec2 age/gender model"]
+    K -->|no / error| J["openSMILE/librosa<br/>pitch heuristic"]
+    I --> L["Confidence calibration<br/>+ quality discount"]
+    J --> L
+    L --> M[JSON response]
+    G --> M
 ```
+
+Each Tier 2 component is independently optional and best-effort: a
+missing token, blocked network, or load failure just skips that step
+and falls through to the next one (or to the conservative "degraded"
+default), the same resilience pattern used for the primary model. This
+was exercised for real while building this repo -- see Testing below.
 
 - **Ingestion** (`app/audio/ingestion.py`, `app/audio/codecs.py`): ffmpeg
   over OS pipes decodes any container/codec (wav, mp3, ogg/opus, m4a,
   AMR, G.711) for the HTTP path; a small numpy G.711 mu-law decoder and
   raw-PCM path handle headerless WebSocket streaming frames.
-- **Quality gate** (`app/audio/quality.py`): WebRTC VAD speech ratio +
-  an energy-contrast SNR proxy + clipping detection decide `good` /
-  `degraded` / `insufficient` before any model runs.
+- **Tier 1 quality gate** (`app/audio/quality.py`): WebRTC VAD speech
+  ratio + an energy-contrast SNR proxy + clipping detection decide
+  `good` / `degraded` / `insufficient` before any model runs.
+- **Tier 2 escalation** (`app/inference/pipeline.py`, `app/audio/
+  vad_pyannote.py`, `enhancement.py`, `quality_confirm_whisper.py`):
+  only reached for `degraded` audio -- see Tool Selection Rationale for
+  why each tool's role is scoped this way.
 - **Inference** (`app/inference/`): a primary pretrained transformer
-  model with a lightweight acoustic-heuristic fallback, orchestrated by
-  `pipeline.py` (see Design Decisions below).
+  model with an openSMILE/librosa-backed acoustic heuristic fallback.
 - **API** (`app/main.py`): FastAPI, async, CPU-bound inference offloaded
   to a thread pool so one slow request never blocks others.
 
@@ -104,12 +124,53 @@ uvicorn app.main:app --reload
 
 ## API
 
+### Enabling Tier 2 (optional)
+
+Tier 2 runs without any setup for SpeechBrain and Whisper (public
+weights, downloaded on first use); pyannote's VAD needs an extra step
+since its models are gated:
+
+```bash
+# 1. accept terms at https://hf.co/pyannote/segmentation
+# 2. create a token at https://hf.co/settings/tokens
+export VOICEATTR_HF_TOKEN=hf_...   # or HF_TOKEN, either is read
+```
+
+Any Tier 2 component can be disabled independently if you'd rather
+trade accuracy-on-noisy-audio for a smaller image / faster cold start:
+
+```bash
+export VOICEATTR_ENABLE_PYANNOTE_VAD=false
+export VOICEATTR_ENABLE_SPEECH_ENHANCEMENT=false
+export VOICEATTR_ENABLE_WHISPER_CONFIRMATION=false
+```
+
 | Endpoint | Description |
 |---|---|
 | `POST /analyze` | Multipart `file` field, or raw audio bytes as the body. Optional `contact_id` (form field, `?contact_id=`, or `X-Contact-Id` header). |
 | `WS /ws/analyze` | Query params: `encoding` (`pcm_s16le` default, or `mulaw`), `sample_rate` (default 8000), `contact_id`. Send binary frames; send text `"END"` to flush and close. |
-| `GET /healthz` | Liveness + whether the primary model loaded. |
+| `GET /healthz` | Liveness, plus which of the primary model / pyannote VAD / SpeechBrain enhancer / Whisper confirmer actually loaded. |
 | `GET /metrics` | Prometheus counters/histograms. |
+
+## Tool selection rationale
+
+The brief suggested pyannote.audio, SpeechBrain, openSMILE, librosa,
+Whisper, FastAPI, ffmpeg, Common Voice, and VoxCeleb. All nine are used
+or directly informed a design choice; none were included just to check
+a box -- each has a specific, scoped role, and the scoping matters more
+than the inclusion:
+
+| Tool | Role in this repo |
+|---|---|
+| **FastAPI** | The API layer. Async-native, first-class WebSocket support, Pydantic validation matching the contract exactly. |
+| **ffmpeg** | Container/codec decoding for the HTTP path -- widest telephony codec coverage of anything here, run over OS pipes so audio never touches disk. |
+| **librosa** | Resampling throughout, and the tested pitch-tracking fallback inside the heuristic model when openSMILE isn't available. |
+| **openSMILE** | Primary feature source for the heuristic fallback's gender signal (eGeMAPS F0 extraction is more robust to noisy/unvoiced frames than a raw pitch tracker). The only Tier 2-adjacent tool with **no network dependency at runtime** -- weights ship in the pip wheel -- so it's the one component that's *always* available, verified live in this build. |
+| **pyannote.audio** | Tier 2's first, most-accurate escalation step: a neural VAD re-check specifically for the noisy-environment requirement this brief calls out, where webrtcvad's energy-based detection is weakest. Deliberately *not* the primary VAD -- it's slower and its models are gated on Hugging Face (account + accepted terms + token; see below), so it only runs on the subset of calls Tier 1 couldn't already resolve. |
+| **SpeechBrain** | Tier 2's denoising step (MetricGAN+), applied only to audio Tier 1 flagged as degraded -- this is the concrete implementation of "add speech enhancement ahead of the quality gate" from the design write-up's improvement list. Apache-2.0, so it's also the only Tier 2 model with no licensing caveat. |
+| **Whisper** (tiny) | Tier 2's last-resort tie-breaker via `no_speech_prob`, used only when pyannote and enhancement both leave things ambiguous. Deliberately *not* used for VAD generally -- getting that signal requires a partial decode pass, not just an encoder pass, which is real compute to spend on every call for a signal cheaper tools already give. |
+| **Mozilla Common Voice** | One of the corpora the primary model was trained on; documented in `sample_audio/SOURCING.md` as a free, metadata-labeled source for accuracy testing. |
+| **VoxCeleb** | Same pattern -- training-data provenance for the primary model, and a sourcing option (gated behind an academic-use agreement, so not something this build could fetch directly). |
 
 ## Design decisions & model choice rationale
 
@@ -130,25 +191,30 @@ the same I/O contract) rather than assumed from memory.
 > audEERING, or a model trained in-house / on permissively-licensed
 > data. The heuristic fallback below has no such restriction.
 
-**Fallback: a librosa pitch (F0) heuristic for gender only.** Used when
-the primary model can't load (no network to fetch weights, GPU
+**Fallback: openSMILE/librosa pitch heuristic for gender only.** Used
+when the primary model can't load (no network to fetch weights, GPU
 unavailable and CPU would blow the latency budget) or throws at
 inference time. This is the "hybrid pipeline" the brief suggests, and
-it's what makes the reliability requirement real rather than aspirational:
-the service was live-tested with the primary model unavailable (this
-sandbox has no route to huggingface.co) and correctly served fallback
-predictions the whole time. Age is *not* estimated by the fallback --
-acoustic-only age estimation is unreliable enough that returning
-`unknown` is more honest than a low-confidence guess.
+it's what makes the reliability requirement real rather than
+aspirational: the service was live-tested with the primary model
+unavailable (this sandbox has no route to huggingface.co) and correctly
+served fallback predictions the whole time. Age is *not* estimated by
+the fallback -- acoustic-only age estimation is unreliable enough that
+returning `unknown` is more honest than a low-confidence guess.
+
+**Tier 2 escalation (pyannote / SpeechBrain / Whisper), scoped to
+ambiguous audio only.** Chaining a neural VAD, a denoiser, and an ASR
+model onto every request would blow the 500ms target for no benefit on
+audio that's already clearly good or clearly silent -- so Tier 2 only
+activates when Tier 1's cheap check lands on `degraded`, and each step
+inside it short-circuits as soon as one component resolves the
+ambiguity. This tiering is the actual engineering answer to "how do
+you use these tools without wrecking latency," not just a list of
+integrations.
 
 **ffmpeg over OS pipes, not temp files.** Handles the widest range of
 telephony/compressed codecs (G.711, AMR, Opus, mp3, ...) robustly, and
 never touches disk -- see Privacy below.
-
-**webrtcvad for VAD.** Lightweight, no model download, battle-tested on
-telephony-band audio, negligible latency cost. (It's an old,
-unmaintained wrapper -- see Known Limitations for a real compatibility
-issue this caused.)
 
 **FastAPI + thread-offloaded inference.** Async-native with first-class
 WebSocket support; `run_in_threadpool` keeps CPU-bound model inference
@@ -169,8 +235,16 @@ concurrent load on a single process.
 - **No audio, decoded PCM, or audio-derived embeddings are ever
   logged**, stored, or sent to a third party. Logs contain only request
   metadata: `contact_id`, quality flag, timings, which model served the
-  request. All inference runs on-box against a locally-loaded model --
-  audio never leaves the service boundary.
+  request. **All inference runs on-box against locally-loaded models --
+  audio itself never leaves the service boundary**, including for the
+  Tier 2 components (pyannote/SpeechBrain/Whisper download weights once
+  at startup, then run locally like the primary model; no per-request
+  network calls carry audio anywhere).
+- Using pyannote's VAD requires a personal Hugging Face account and
+  access token (see Quickstart). That token authenticates a one-time
+  model download at startup -- it is never transmitted with call audio,
+  and the component is entirely optional if that account/token
+  requirement is a blocker in your environment.
 - Production recommendations (out of scope for this local
   docker-compose reference deployment): TLS/WSS termination in front of
   the service; a documented retention policy of "zero"; and legal review
@@ -186,17 +260,27 @@ concurrent load on a single process.
   model exception at inference time -> automatic fallback, not a `500`;
   any other unhandled exception -> generic `500` (no internals leaked)
   plus a server-side log entry.
+- **Four independent best-effort component loads at startup:** primary
+  model, pyannote VAD, SpeechBrain enhancer, Whisper confirmer. Each
+  logs a distinct outcome (`*_loaded`, `*_disabled` for a deliberate
+  config choice, `*_unavailable` for a load failure) and the service
+  starts and serves correctly with any subset missing -- verified live
+  in this sandbox, where all four Tier 2/primary loads genuinely fail
+  (no network route to Hugging Face or OpenAI's model CDN) and the
+  service still returns correct, fast responses via the fully-local
+  openSMILE/librosa fallback.
 - **Startup warmup:** the fallback model's first call pays a ~1.4s
   one-time numba JIT-compilation cost (measured on this hardware). The
   service now runs a throwaway prediction during startup so that cost
   never lands on a real caller -- verified before/after with a live
   server (1623ms -> 247ms on the first real request).
 - **Structured logs:** JSON via `python-json-logger`, one line per
-  request with quality, timings, and which model served it.
+  request with quality, timings, which model served it, and the Tier 2
+  escalation trail when one ran.
 - **Metrics:** `GET /metrics` exposes Prometheus counters
   (`voiceattr_requests_total` by quality/model) and a latency histogram.
-- **Health check:** `GET /healthz` reports liveness and whether the
-  primary model is loaded (vs. running fallback-only).
+- **Health check:** `GET /healthz` reports liveness and which of the
+  four optional-to-load components are actually active right now.
 
 ## Testing & verification
 
@@ -206,16 +290,37 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pytest -v
 ```
 
-25 tests, all passing in this repo's own CI-equivalent run:
-audio codecs (PCM/mu-law round-trips, resampling), the quality gate
+36 tests, all passing in this repo's own CI-equivalent run: audio
+codecs (PCM/mu-law round-trips, resampling), the Tier 1 quality gate
 (SNR ranking, clipping, VAD-based insufficient/short-clip detection),
 the heuristic model (pitch-based gender on synthetic low/high-pitch
-tones), the full API contract via `TestClient` (multipart, raw stream,
-error cases, a real WebSocket round-trip), and the wav2vec2 model's
-custom head against a tiny randomly-initialized config (validates our
-architecture/forward-pass code without requiring the real ~1.2GB
-weights, which aren't reachable from every environment -- including the
-sandbox this was built in).
+tones, both via librosa and via a **live** openSMILE integration test
+that recovers ~121Hz from a clip synthesized at 120Hz), the full API
+contract via `TestClient` (multipart, raw stream, error cases, a real
+WebSocket round-trip), the wav2vec2 model's custom head against a tiny
+randomly-initialized config (validates architecture/forward-pass code
+without the real ~1.2GB weights), and the **Tier 2 escalation
+orchestration** against stub pyannote/SpeechBrain/Whisper components
+(`test_pipeline_escalation.py`) -- promotion to `good`, demotion to
+`insufficient`, fall-through on component failure, and the
+no-components-available case, all with Tier 1 quality controlled
+deterministically via monkeypatching rather than depending on a real
+clip landing in the right bucket.
+
+**What was and wasn't verified against the real Tier 2 models:**
+openSMILE runs fully locally (weights ship in the pip wheel) and was
+exercised end-to-end, live, in this build. pyannote.audio, SpeechBrain,
+and Whisper all fetch weights from Hugging Face / OpenAI's CDN at
+first use, and this sandbox has no route to either -- so those three
+were verified only at the import/API level (confirming they load and
+fail *for the expected reason*, not a code bug) plus the orchestration
+tests above. Two real API bugs were caught this way, not guessed at:
+`pyannote.audio` 4.x renamed `use_auth_token=` to `token=` (fixed in
+`vad_pyannote.py`), and the escalation logic was validated against
+stubs standing in for the real network calls. Confirming the *actual
+accuracy* of pyannote's VAD, SpeechBrain's denoising, and Whisper's
+tie-breaking on real noisy logistics audio is the first thing to do in
+an environment with normal internet access.
 
 **Smoke test against a live instance:**
 
@@ -227,10 +332,16 @@ python scripts/smoke_test.py sample_audio/synthetic_smoke_test.wav
 See `sample_audio/SOURCING.md` for real speech samples (the bundled
 file is a synthetic tone -- good for pipeline plumbing, not accuracy).
 
-**Measured on this hardware** (modest CPU, fallback model, after
-warmup): steady-state end-to-end latency ~190-240ms for a 4s clip --
-comfortably under the 500ms target. The primary transformer model on
-CPU will likely be slower; see Scaling below.
+**Measured on this hardware** (modest CPU, fallback-only path -- Tier 2
+unavailable here, see above): steady-state end-to-end latency
+~190-240ms for a 4s clip, comfortably under the 500ms target. This
+reflects the common case (good-quality audio, or degraded audio with no
+Tier 2 components to escalate to). **Not measured:** Tier 2's actual
+latency contribution when pyannote/SpeechBrain/Whisper are reachable --
+each is a real model forward pass, so budget for meaningfully more than
+190-240ms on the subset of calls that escalate, and load-test this
+specifically before relying on the 500ms target for degraded audio in
+an environment where Tier 2 is enabled.
 
 ## Known limitations
 
@@ -253,15 +364,32 @@ CPU will likely be slower; see Scaling below.
   word-like pauses still reads as `degraded`, since a pure tone isn't
   spectrally speech-like enough for the VAD -- the gate is conservative
   by design, which is the right failure direction here.
-- **Model licensing.** The reference weights are CC BY-NC-SA 4.0 --
-  non-commercial. See Design Decisions above.
-- **Two real forward-compatibility bugs were caught and fixed during
-  build**, both worth knowing about if you bump dependencies:
+- **Model & toolkit licensing/access, three separate constraints:**
+  the primary model's weights are **CC BY-NC-SA 4.0** (non-commercial);
+  the **openSMILE toolkit** is free for research/education but a
+  commercial product needs a separate license from audEERING; **pyannote's
+  VAD models are gated** on Hugging Face (free, but requires an account,
+  accepting terms, and a token -- not a frictionless anonymous download
+  like the others). SpeechBrain (Apache-2.0) and Whisper (MIT) have
+  neither constraint. See Design Decisions above.
+- **Three real forward-compatibility bugs were caught and fixed during
+  build**, worth knowing about if you bump dependencies:
   `transformers>=5` breaks this model's 2023-era custom-head
   `init_weights()` pattern (pin `<5`); `setuptools` is removing
   `pkg_resources`, which the unmaintained `webrtcvad` package still
-  imports at load time (pin `setuptools<81`, or replace `webrtcvad`
-  with a maintained VAD if this drags on).
+  imports at load time (pin `setuptools<81`); and `pyannote.audio` 4.x
+  renamed `use_auth_token=` to `token=` versus what most existing
+  tutorials still show (fixed in `vad_pyannote.py` -- re-check if you
+  bump that pin, this library moves fast).
+- **Tier 2's real-world accuracy and latency are unverified in this
+  build.** This sandbox has no route to Hugging Face or OpenAI's model
+  CDN, so pyannote/SpeechBrain/Whisper were validated at the
+  import/orchestration level (see Testing above) but never actually run
+  against real noisy audio here. Before relying on Tier 2 in production:
+  confirm it actually improves accuracy on real logistics-floor
+  recordings (not just that it loads), and load-test its latency
+  contribution -- three more model forward passes on the escalation
+  path is a real cost that this build could only estimate, not measure.
 - **CPU-only inference on the primary model** may exceed the 500ms
   target on modest hardware -- GPU or a quantized/ONNX export is
   recommended for a hard latency SLO (see Scaling).

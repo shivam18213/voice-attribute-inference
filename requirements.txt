@@ -32,3 +32,32 @@ python-json-logger==2.0.7
 
 pytest==9.1.1
 httpx==0.28.1
+
+# --- Optional Tier-2 components (all best-effort at runtime; see
+# app/main.py's _load_optional and README: Tool Selection Rationale) ---
+
+# openSMILE: richer, noise-robust pitch extraction for the heuristic
+# fallback. Toolkit license: free for research/education; a commercial
+# product needs a separate license from audEERING (same category of
+# constraint as the primary model -- see README).
+opensmile==2.6.0
+
+# pyannote.audio: higher-accuracy VAD for ambiguous "degraded" audio.
+# Gated on Hugging Face -- requires accepting terms + a personal access
+# token (VOICEATTR_HF_TOKEN / HF_TOKEN). Unavailable without one, and
+# the service runs fine without it (see README). NOTE: this library has
+# had breaking API changes between major versions -- verified during
+# build that 4.x renamed `use_auth_token=` to `token=` versus what most
+# tutorials still show; re-check app/audio/vad_pyannote.py against
+# whatever version resolves if you bump this pin.
+pyannote.audio==4.0.7
+
+# SpeechBrain: MetricGAN+ speech enhancement for noisy "degraded" audio.
+# Apache-2.0, no licensing caveat.
+speechbrain==1.1.0
+
+# Whisper: tiny-model tie-breaker for still-ambiguous audio after
+# enhancement. MIT license.
+openai-whisper==20250625
+
+

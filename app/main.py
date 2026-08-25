@@ -38,10 +38,31 @@ def _warm_up(model, sample_rate: int) -> None:
         logger.warning("model_warmup_failed", extra={"error": str(exc)})
 
 
+def _load_optional(name: str, loader, disabled_reason: str | None = None):
+    """Shared best-effort loader for every Tier-2 component: disabled ->
+    None with a log line; load failure -> None with a warning, never a
+    crash. Mirrors the primary-model fallback pattern used throughout."""
+    if disabled_reason:
+        logger.info(f"{name}_disabled", extra={"reason": disabled_reason})
+        return None
+    try:
+        component = loader()
+        logger.info(f"{name}_loaded")
+        return component
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"{name}_unavailable", extra={"error": str(exc)})
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global pipeline
-    fallback = HeuristicAttributeModel()
+
+    opensmile_features = _load_optional(
+        "opensmile",
+        lambda: __import__("app.audio.features_opensmile", fromlist=["OpenSmileFeatures"]).OpenSmileFeatures(),
+    )
+    fallback = HeuristicAttributeModel(opensmile_features=opensmile_features)
     _warm_up(fallback, settings.sample_rate)
 
     primary = None
@@ -61,7 +82,34 @@ async def lifespan(app: FastAPI):
             "primary_model_unavailable_using_heuristic_fallback",
             extra={"error": str(exc), "model": settings.model_name},
         )
-    pipeline = InferencePipeline(primary_model=primary, fallback_model=fallback)
+
+    pyannote_vad = _load_optional(
+        "pyannote_vad",
+        lambda: __import__("app.audio.vad_pyannote", fromlist=["PyannoteVAD"]).PyannoteVAD(settings.hf_token),
+        disabled_reason=(
+            None if (settings.enable_pyannote_vad and settings.hf_token) else "disabled_or_no_hf_token"
+        ),
+    )
+    speech_enhancer = _load_optional(
+        "speech_enhancer",
+        lambda: __import__("app.audio.enhancement", fromlist=["SpeechEnhancer"]).SpeechEnhancer(),
+        disabled_reason=None if settings.enable_speech_enhancement else "disabled",
+    )
+    whisper_confirmer = _load_optional(
+        "whisper_confirmer",
+        lambda: __import__(
+            "app.audio.quality_confirm_whisper", fromlist=["WhisperSpeechConfirmer"]
+        ).WhisperSpeechConfirmer(settings.whisper_model_size),
+        disabled_reason=None if settings.enable_whisper_confirmation else "disabled",
+    )
+
+    pipeline = InferencePipeline(
+        primary_model=primary,
+        fallback_model=fallback,
+        pyannote_vad=pyannote_vad,
+        speech_enhancer=speech_enhancer,
+        whisper_confirmer=whisper_confirmer,
+    )
     yield
     pipeline = None
 
@@ -82,9 +130,14 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 @app.get("/healthz")
 async def healthz():
+    if pipeline is None:
+        return {"status": "starting"}
     return {
         "status": "ok",
-        "primary_model_loaded": bool(pipeline and pipeline.primary_model is not None),
+        "primary_model_loaded": pipeline.primary_model is not None,
+        "pyannote_vad_loaded": pipeline.pyannote_vad is not None,
+        "speech_enhancer_loaded": pipeline.speech_enhancer is not None,
+        "whisper_confirmer_loaded": pipeline.whisper_confirmer is not None,
     }
 
 
@@ -155,6 +208,7 @@ async def analyze(request: Request):
             "model_ms": model_ms,
             "snr_db": qmetrics.get("snr_db"),
             "speech_ratio": qmetrics.get("speech_ratio"),
+            "escalation": qmetrics.get("escalation"),
         },
     )
 

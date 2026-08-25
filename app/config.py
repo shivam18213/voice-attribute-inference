@@ -26,12 +26,31 @@ class Settings(BaseSettings):
     quality_snr_good_db: float = 15.0
     quality_snr_degraded_db: float = 5.0
 
+    # Optional, tiered quality/robustness components. All are best-effort:
+    # if unavailable (no token, no network, load failure) the service
+    # silently runs without them rather than failing -- same resilience
+    # pattern as the primary/fallback model split. Each only runs on the
+    # subset of requests where it earns its latency cost (see
+    # inference/pipeline.py) so the common "good audio" case stays fast.
+    enable_pyannote_vad: bool = True
+    enable_speech_enhancement: bool = True
+    enable_whisper_confirmation: bool = True
+    # pyannote's VAD models are gated on Hugging Face: accept terms at
+    # hf.co/pyannote/segmentation, then generate a token at
+    # hf.co/settings/tokens. Standard HF env var name also respected.
+    hf_token: str | None = None
+    whisper_model_size: str = "tiny"
+
     # Ops
     log_level: str = "INFO"
     enable_metrics: bool = True
 
 
 settings = Settings()
+if settings.hf_token is None:
+    import os
+
+    settings.hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
 
 
 def resolve_device(requested: str) -> str:

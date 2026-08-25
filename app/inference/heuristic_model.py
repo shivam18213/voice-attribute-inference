@@ -5,18 +5,23 @@ would blow the latency budget, etc.) or as a fast sanity path. Exposes
 the same `.predict(audio, sample_rate) -> dict` interface as the primary
 model so the pipeline can swap between them transparently.
 
-Gender is estimated from median pitch (F0) -- a well-established, if
-approximate, acoustic correlate. Age from acoustics alone is not
-reliable enough to report responsibly, so this fallback always returns
-'unknown' for age rather than fabricate a bracket.
+Gender is estimated from median/mean pitch (F0) -- a well-established,
+if approximate, acoustic correlate. Preferentially uses openSMILE's
+eGeMAPS pitch extraction when available (more robust voicing detection
+in noise); falls back to librosa's pYIN otherwise -- same best-effort
+resilience pattern as the rest of this service. Age from acoustics
+alone is not reliable enough to report responsibly, so this fallback
+always returns 'unknown' for age rather than fabricate a bracket.
 """
 from __future__ import annotations
+
+from typing import Optional
 
 import numpy as np
 import librosa
 
 
-def _median_voiced_f0(audio: np.ndarray, sample_rate: int) -> float:
+def _median_voiced_f0_librosa(audio: np.ndarray, sample_rate: int) -> float:
     if len(audio) < sample_rate * 0.2:  # pyin needs a minimum window
         return float("nan")
     f0, voiced_flag, _ = librosa.pyin(
@@ -35,8 +40,21 @@ def _median_voiced_f0(audio: np.ndarray, sample_rate: int) -> float:
 
 
 class HeuristicAttributeModel:
+    def __init__(self, opensmile_features: Optional["OpenSmileFeatures"] = None):  # noqa: F821
+        self._opensmile = opensmile_features
+
+    def _estimate_pitch_hz(self, audio: np.ndarray, sample_rate: int) -> float:
+        if self._opensmile is not None:
+            try:
+                pitch = self._opensmile.mean_pitch_hz(audio, sample_rate)
+                if not np.isnan(pitch):
+                    return pitch
+            except Exception:  # noqa: BLE001 - fall through to librosa
+                pass
+        return _median_voiced_f0_librosa(audio, sample_rate)
+
     def predict(self, audio: np.ndarray, sample_rate: int) -> dict:
-        f0 = _median_voiced_f0(audio, sample_rate)
+        f0 = self._estimate_pitch_hz(audio, sample_rate)
         if np.isnan(f0):
             return {
                 "gender": "unknown", "gender_confidence": 0.0,
