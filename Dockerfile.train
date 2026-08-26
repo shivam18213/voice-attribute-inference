@@ -1,0 +1,21 @@
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+
+COPY requirements-train.txt requirements.txt ./
+
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir -r requirements-train.txt
+
+COPY app ./app
+COPY scripts ./scripts
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/workspace
+
+ENTRYPOINT ["python", "scripts/train_common_voice.py"]

@@ -8,7 +8,9 @@ test_wav2vec2_architecture.py for that).
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -102,3 +104,29 @@ def test_ws_analyze_streams_prediction(low_pitch_wav_bytes):
 
     assert result["gender"]["prediction"] in {"male", "female", "unknown"}
     assert result["audio_quality"] in {"good", "degraded", "insufficient"}
+
+
+@pytest.mark.parametrize(
+    "sample_path,content_type",
+    [
+        ("sample_audio/female1.wav", "audio/wav"),
+        ("sample_audio/male1.m4a", "audio/mp4"),
+        ("sample_audio/male2.wav", "audio/wav"),
+        ("sample_audio/male4.ogg", "audio/ogg"),
+        ("sample_audio/synthetic_smoke_test.wav", "audio/wav"),
+    ],
+)
+def test_sample_audio_files_are_accepted(sample_path, content_type):
+    path = Path(sample_path)
+    assert path.exists()
+
+    client = _client_with_heuristic_pipeline()
+    files = {"file": (path.name, io.BytesIO(path.read_bytes()), content_type)}
+    resp = client.post("/analyze", files=files, data={"contact_id": f"sample-{path.stem}"})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["contact_id"] == f"sample-{path.stem}"
+    assert body["gender"]["prediction"] in {"male", "female", "unknown"}
+    assert body["age_bracket"]["prediction"] in {"18-30", "31-45", "46-60", "60+", "unknown"}
+    assert body["audio_quality"] in {"good", "degraded", "insufficient"}

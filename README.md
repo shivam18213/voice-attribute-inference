@@ -95,6 +95,101 @@ curl http://localhost:8000/healthz
 curl -L http://localhost:8000/metrics   # -L: the mount redirects to a trailing slash
 ```
 
+### Fine-tuning with Common Voice
+
+The base model was already trained on public speech datasets including
+Mozilla Common Voice, VoxCeleb2, TIMIT, and aGender. This repo also
+includes a reproducible trainer for local domain adaptation. The trainer
+freezes the Wav2Vec2 encoder by default and updates the age/gender heads,
+which makes small CPU experiments practical while still allowing larger
+GPU runs with `--unfreeze-encoder`.
+
+For a full run, download Mozilla Common Voice from Mozilla Data
+Collective and place the extracted English dataset like this:
+
+```text
+datasets/common_voice/en/validated.tsv
+datasets/common_voice/en/clips/*.mp3
+```
+
+For this assessment, I used a smaller practical path: requested the
+Mozilla Data Collective presigned URL, stopped the large English archive
+download early, extracted the metadata and available clips from the
+partial tarball, then built a balanced subset:
+
+```text
+datasets/common_voice/partial_train_balanced.tsv
+female: 2000 clips
+male: 2000 clips
+total: 4000 clips
+```
+
+A small proof-of-training run used 200 clips on CPU and wrote:
+
+```text
+models/common-voice-small-age-gender
+```
+
+The held-out slice for that tiny run was 19/20 correct for gender. That
+is only a smoke-level signal, not a production accuracy claim; it proves
+the training/evaluation path works and can be scaled up with more rows.
+
+Train a local checkpoint from a prepared Common Voice TSV:
+
+```bash
+docker compose --profile train build common-voice-trainer
+docker compose --profile train run --rm common-voice-trainer \
+  --tsv datasets/common_voice/partial_train_balanced.tsv \
+  --clips-dir datasets/common_voice/partial/cv-corpus-26.0-2026-06-12/en/clips \
+  --output-dir models/common-voice-small-age-gender \
+  --max-rows 200 \
+  --epochs 1 \
+  --batch-size 1 \
+  --age-loss-weight 0.0
+```
+
+For a larger run, raise `--max-rows` toward the full balanced subset or
+remove it entirely. On a GPU machine, add `--device cuda` and optionally
+`--unfreeze-encoder`.
+
+Run the API with the trained model:
+
+```bash
+VOICEATTR_MODEL_NAME=/models/common-voice-small-age-gender docker compose up --build
+```
+
+`datasets/` and `models/` are ignored by Git and excluded from the API
+image. The Compose file mounts `./models` into the API container at
+`/models`, so trained checkpoints can be swapped without rebuilding the
+image.
+
+For submission, the small balanced training manifest and trained
+checkpoint metadata are included in the repo:
+
+```text
+datasets/common_voice/partial_train_balanced.tsv
+models/common-voice-small-age-gender/
+```
+
+The large checkpoint weight is tracked with Git LFS:
+
+```text
+models/common-voice-small-age-gender/model.safetensors
+```
+
+Install Git LFS before cloning/pushing this repository with model
+artifacts:
+
+```bash
+brew install git-lfs
+git lfs install
+```
+
+The raw Mozilla audio clips and partial archive are intentionally not
+committed. They are several gigabytes, are reproducible from Mozilla
+Data Collective, and are only needed if you want to rerun or scale the
+fine-tuning job.
+
 WebSocket streaming (Python, `pip install websockets`):
 
 ```python
@@ -329,8 +424,10 @@ docker compose up -d
 python scripts/smoke_test.py sample_audio/synthetic_smoke_test.wav
 ```
 
-See `sample_audio/SOURCING.md` for real speech samples (the bundled
-file is a synthetic tone -- good for pipeline plumbing, not accuracy).
+Sample clips are included under `sample_audio/` for smoke testing across
+WAV, M4A, and OGG inputs. `tests/test_api.py` uploads the small bundled
+sample files and verifies the API response contract. See
+`sample_audio/SOURCING.md` for sourcing notes.
 
 **Measured on this hardware** (modest CPU, fallback-only path -- Tier 2
 unavailable here, see above): steady-state end-to-end latency

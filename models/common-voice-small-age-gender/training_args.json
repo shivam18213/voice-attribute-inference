@@ -1,0 +1,18 @@
+{
+  "tsv": "datasets/common_voice/partial_train_balanced.tsv",
+  "clips_dir": "datasets/common_voice/partial/cv-corpus-26.0-2026-06-12/en/clips",
+  "output_dir": "models/common-voice-small-age-gender",
+  "base_model": "audeering/wav2vec2-large-robust-24-ft-age-gender",
+  "device": "cpu",
+  "sample_rate": 16000,
+  "max_seconds": 5.0,
+  "max_rows": 200,
+  "epochs": 1,
+  "batch_size": 1,
+  "learning_rate": 0.0001,
+  "weight_decay": 0.01,
+  "age_loss_weight": 0.0,
+  "val_fraction": 0.1,
+  "seed": 7,
+  "unfreeze_encoder": false
+}

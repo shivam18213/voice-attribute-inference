@@ -1,0 +1,9 @@
+models/**/*.safetensors filter=lfs diff=lfs merge=lfs -text
+models/**/*.pt filter=lfs diff=lfs merge=lfs -text
+models/**/*.bin filter=lfs diff=lfs merge=lfs -text
+models/**/*.onnx filter=lfs diff=lfs merge=lfs -text
+datasets/**/*.mp3 filter=lfs diff=lfs merge=lfs -text
+datasets/**/*.wav filter=lfs diff=lfs merge=lfs -text
+datasets/**/*.ogg filter=lfs diff=lfs merge=lfs -text
+datasets/**/*.m4a filter=lfs diff=lfs merge=lfs -text
+datasets/**/*.tar.gz filter=lfs diff=lfs merge=lfs -text

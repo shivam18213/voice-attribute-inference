@@ -1,0 +1,4 @@
+numpy==2.4.4
+pydantic-settings==2.15.0
+transformers==4.46.3
+tqdm==4.67.1

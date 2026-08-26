@@ -1,8 +1,5 @@
-# syntax=docker/dockerfile:1
-FROM python:3.11-slim
+FROM python:3.12-slim
 
-# ffmpeg: container/codec decoding (Task 1: telephony/compressed audio).
-# build-essential/python3-dev: webrtcvad compiles a small C extension.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     build-essential \
@@ -12,11 +9,7 @@ WORKDIR /app
 
 COPY requirements.txt .
 
-# torch installed separately from the official CPU wheel index -- keeps
-# the image to a CPU-only build (no CUDA libs) since VOICEATTR_DEVICE
-# defaults to auto-detect-and-fall-back-to-cpu. Swap this line for a
-# CUDA index (see README: Scaling) to deploy on GPU.
-RUN pip install --no-cache-dir torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app

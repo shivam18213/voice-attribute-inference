@@ -7,3 +7,10 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .DS_Store
+datasets/*
+!datasets/common_voice/
+datasets/common_voice/*
+!datasets/common_voice/partial_train_balanced.tsv
+models/*
+!models/common-voice-small-age-gender/
+!models/common-voice-small-age-gender/*

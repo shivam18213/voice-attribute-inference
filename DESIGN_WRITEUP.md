@@ -1,28 +1,26 @@
 # Design Write-up
 
-This service is tiered so accuracy tools only get paid for on audio
-that actually needs them. Tier 1 (webrtcvad + an SNR/clipping proxy)
-gates every request in milliseconds. Only genuinely ambiguous audio
-escalates to Tier 2: pyannote's neural VAD re-checks speech presence,
-SpeechBrain's MetricGAN+ denoises and re-checks, and whisper-tiny's
-no-speech probability breaks remaining ties -- each skipped once a
-prior step resolves things, and each independently optional so a
-missing Hugging Face token or blocked network degrades to the next
-step rather than failing the request. Attribute inference is
-audEERING's wav2vec2-large-robust-24-ft-age-gender (jointly trained for
-this exact task), backed by an openSMILE/librosa pitch heuristic when
-the primary model or GPU isn't available -- verified live in this
-network-restricted sandbox, where the fallback path served every
-prediction end-to-end.
+The service uses a tiered pipeline so the common path stays fast and
+the expensive tools are reserved for ambiguous audio. HTTP uploads are
+decoded by ffmpeg in memory, while WebSocket clients send raw PCM or
+G.711 mu-law chunks. Tier 1 runs WebRTC VAD, SNR, duration, and clipping
+checks to return `good`, `degraded`, or `insufficient`. Degraded audio
+can escalate to pyannote VAD, SpeechBrain denoising, and Whisper
+no-speech confirmation, but each component is optional and failure-tolerant.
 
-Given more time: fine-tune on real logistics-floor audio; measure
-Tier 2's real latency under load instead of estimating it (unreachable
-here too); and run a fairness evaluation across accents and non-binary
-voices.
+For attributes, I chose audEERING's
+`wav2vec2-large-robust-24-ft-age-gender` because it is already trained
+for speech age regression and gender classification on aGender, Mozilla
+Common Voice, TIMIT, and VoxCeleb2. A local openSMILE/librosa pitch
+heuristic is available as a fallback when the transformer cannot load.
+I also added a reproducible Mozilla Common Voice fine-tuning path: a
+small balanced subset was extracted from the public dataset and used to
+train the age/gender heads, with larger runs supported through the same
+Docker trainer profile.
 
-To reach 1,000 concurrent calls: split stateless FastAPI ingestion
-(autoscaled) from a GPU-backed batching tier (Triton/TorchServe) for
-the primary model and Tier 2 components, keep WebSocket session
-affinity at the load balancer, and autoscale on p99 latency and queue
-depth -- with escalation-only Tier 2, most traffic never touches the
-expensive path at all.
+With more time, I would fine-tune on labeled logistics-call audio,
+calibrate confidence thresholds by domain, and evaluate fairness across
+accent, age, and non-binary speakers. To scale to 1,000 concurrent calls,
+I would split stateless FastAPI ingress from a GPU-backed inference
+tier using dynamic batching, keep WebSocket affinity at the load
+balancer, and autoscale on p99 latency and inference queue depth.

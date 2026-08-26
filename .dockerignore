@@ -9,5 +9,8 @@ tests
 README.md
 DESIGN_WRITEUP.md
 sample_audio
-scripts
 .github
+datasets
+models
+*.tar.gz
+*.tsv
