@@ -1,27 +1,4 @@
-"""
-Orchestrates: quality gate -> [optional escalation for ambiguous audio]
--> model selection -> confidence calibration.
-
-Tiered by design, not because every tool must be used, but because
-chaining pyannote + SpeechBrain enhancement + Whisper on every request
-would blow the 500ms budget for no benefit on already-good audio:
-
-  Tier 1 (always, ~ms):        webrtcvad + SNR + clipping (quality.py)
-  Tier 2 (only if Tier 1 says "degraded", i.e. genuinely ambiguous):
-                                pyannote VAD re-check, then -- if still
-                                ambiguous -- SpeechBrain denoising +
-                                re-check, then -- if *still* ambiguous
-                                -- Whisper-tiny as a final tie-breaker.
-  Tier 3:                      run the primary/fallback attribute model
-                                on whichever audio (original or
-                                enhanced) ended up better.
-
-Each Tier 2 component is independently optional (config-gated, and
-best-effort even when enabled -- a load failure just skips that step).
-"good" and "insufficient" from Tier 1 skip Tier 2 entirely: clearly
-good audio doesn't need more convincing, and clearly silent audio isn't
-worth spending a denoiser on.
-"""
+"""Quality gate, optional cleanup, model selection, and confidence handling."""
 from __future__ import annotations
 
 import time
@@ -49,9 +26,7 @@ class InferencePipeline:
         self.whisper_confirmer = whisper_confirmer
 
     def _escalate_ambiguous_audio(self, audio: np.ndarray, sample_rate: int, qmetrics: dict):
-        """Tier 2: only reached when Tier 1 quality == 'degraded'. Tries
-        progressively more expensive signals until confident, returning
-        (possibly-enhanced audio, new quality label, escalation trail)."""
+        """Try the slower quality checks only for degraded audio."""
         trail = []
 
         if self.pyannote_vad is not None:

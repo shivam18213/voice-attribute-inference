@@ -2,12 +2,11 @@
 
 ## Overview
 
-This repository implements a FastAPI service for estimating caller
-gender and age bracket from short speech audio. It supports both
-`POST /analyze` for multipart/raw audio and `WS /ws/analyze` for
-streaming PCM or G.711 mu-law frames. The response follows the required
-contract with `contact_id`, prediction objects, confidence scores,
-processing time, and an `audio_quality` flag.
+This is a FastAPI service that estimates caller gender and age bracket
+from short speech clips. It has a normal HTTP endpoint,
+`POST /analyze`, and a streaming WebSocket endpoint, `WS /ws/analyze`.
+The response follows the assignment contract: `contact_id`, gender,
+age bracket, confidence scores, processing time, and `audio_quality`.
 
 ## How To Run
 
@@ -30,23 +29,22 @@ curl http://localhost:8000/healthz
 curl -L http://localhost:8000/metrics
 ```
 
-## How To Submit
+## Submission Notes
 
-1. Push the private GitHub repository with Git LFS enabled.
-2. Include this file, `README.md`, and `DESIGN_WRITEUP.md` as the main
-   reviewer entry points.
-3. Share the Docker image tag if using the model-included release image.
-4. In the submission note, mention that sample audio files are included
-   under `sample_audio/` and that the trained model weight is tracked
-   through Git LFS.
+The best reviewer entry point is this file. `README.md` has the full
+setup and API details, and `DESIGN_WRITEUP.md` contains the short design
+write-up requested in the prompt.
 
-Before pushing:
+The trained model weight is stored with Git LFS. Sample clips are
+included under `sample_audio/`, and the Docker Hub image includes the
+small fine-tuned checkpoint.
+
+Useful commands:
 
 ```bash
 git lfs install
-git status
-git commit -m "Complete voice attribute inference service"
-git push origin main
+docker compose up --build
+docker run -p 8000:8000 shivam18213/voice-attribute-inference:latest
 ```
 
 ## Assignment Coverage
@@ -67,30 +65,29 @@ git push origin main
 
 ## Model Choice
 
-The primary model is `audeering/wav2vec2-large-robust-24-ft-age-gender`.
-It was chosen because it directly targets the assignment: speech age
-regression plus gender classification. Its published training data
-includes aGender, Mozilla Common Voice, TIMIT, and VoxCeleb2. The model
-outputs a continuous age estimate and gender probabilities over
-`child`, `female`, and `male`; this API maps `child` to `unknown`
-because the contract has no child category.
+I used `audeering/wav2vec2-large-robust-24-ft-age-gender` as the primary
+model because it already solves the same task: speech age regression and
+gender classification. Its published training data includes aGender,
+Mozilla Common Voice, TIMIT, and VoxCeleb2. The model returns age as a
+continuous value and gender probabilities over `child`, `female`, and
+`male`; this API maps `child` to `unknown` because the required contract
+does not include a child category.
 
-The fallback path uses openSMILE/librosa acoustic features, mainly pitch
-statistics, to produce conservative gender estimates when the primary
-model cannot load. Age is returned as `unknown` in the fallback because
-acoustic-only age prediction is too unreliable for a useful API contract.
+There is also an openSMILE/librosa fallback. It uses pitch-related
+features for a conservative gender estimate if the transformer cannot
+load. The fallback does not guess age, because age from simple acoustic
+features is too noisy to be useful.
 
 ## Training Data
 
-The base model already benefits from public datasets, including Mozilla
-Common Voice and VoxCeleb2. I also added a reproducible fine-tuning
-workflow using Mozilla Common Voice through the `common-voice-trainer`
-Docker profile.
+The base model already uses public speech datasets, including Mozilla
+Common Voice and VoxCeleb2. I added a reproducible fine-tuning workflow
+around Mozilla Common Voice through the `common-voice-trainer` Docker
+profile.
 
-For local experimentation, the full English Common Voice archive was not
-fully downloaded because it is about 88 GiB compressed. Instead, a
-partial archive was used to extract metadata and available clips. From
-that data, a balanced subset was prepared:
+The full English Common Voice archive is about 88 GiB compressed, which
+is too large for a quick local run. I used a partial download, extracted
+the available metadata and clips, and prepared a balanced subset:
 
 ```text
 datasets/common_voice/partial_train_balanced.tsv
@@ -99,19 +96,16 @@ male: 2000 clips
 total: 4000 clips
 ```
 
-A small CPU-friendly proof run trained on 200 clips and saved a local
-checkpoint at:
+A small CPU-friendly run trained on 200 clips and saved this checkpoint:
 
 ```text
 models/common-voice-small-age-gender
 ```
 
-The trained checkpoint can be included through Git LFS because the
-weight file is larger than GitHub's normal file limit. The raw Mozilla
-audio archive and extracted clips are intentionally kept as local
-artifacts because they are several gigabytes even for the partial
-download. The repo includes the trainer code so the run can be
-reproduced or scaled up:
+The checkpoint is tracked with Git LFS because the weight file is larger
+than GitHub's normal file limit. The raw Mozilla audio archive and
+extracted clips are kept local because they are several gigabytes. The
+trainer code is included so the same run can be repeated or scaled up:
 
 ```bash
 docker compose --profile train run --rm common-voice-trainer \
@@ -132,13 +126,12 @@ VOICEATTR_MODEL_NAME=/models/common-voice-small-age-gender docker compose up --b
 
 ## Known Limitations
 
-Gender and age inference from voice is probabilistic and should be used
-as a personalization signal, not as ground truth. Accuracy can degrade
-on noisy, old, compressed, accented, or out-of-domain recordings. The
-current confidence values are useful operational signals but are not
-fully calibrated probabilities. For production, I would collect labeled
-logistics-call samples, tune confidence/quality thresholds against that
-domain, and return `unknown` more aggressively for degraded audio.
+Gender and age from voice should be treated as estimates, not facts.
+Accuracy can drop on noisy, old, compressed, accented, or out-of-domain
+recordings. The confidence values are useful for routing and product
+logic, but they are not fully calibrated probabilities. In production I
+would collect labeled logistics-call samples, tune thresholds on that
+data, and return `unknown` more often for degraded audio.
 
 The primary model weights are non-commercial (`CC BY-NC-SA 4.0`), so a
 commercial deployment should use a licensed model or an internally
@@ -147,8 +140,7 @@ Face token and accepted model terms.
 
 ## Scaling Plan
 
-For 1,000 concurrent calls, I would keep FastAPI ingestion stateless and
-horizontally scaled, keep WebSocket sessions sticky at the load balancer,
-and send inference to a separate GPU-backed service using dynamic
-batching through Triton or TorchServe. Autoscaling should be based on
+For 1,000 concurrent calls, I would keep FastAPI ingestion stateless,
+make WebSocket sessions sticky at the load balancer, and move inference
+to a separate GPU-backed service with dynamic batching. I would scale on
 p99 latency and inference queue depth rather than only CPU utilization.

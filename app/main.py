@@ -27,10 +27,7 @@ pipeline: Optional[InferencePipeline] = None
 
 
 def _warm_up(model, sample_rate: int) -> None:
-    """Runs one throwaway prediction so JIT-compiled paths (numba, inside
-    librosa's pitch tracker) pay their compilation cost at startup rather
-    than on the first real caller. Best-effort: a warmup failure should
-    never prevent the service from starting."""
+    """Pay the first-call model cost at startup when possible."""
     try:
         dummy = np.random.RandomState(0).randn(sample_rate).astype(np.float32) * 0.05
         model.predict(dummy, sample_rate)
@@ -39,9 +36,7 @@ def _warm_up(model, sample_rate: int) -> None:
 
 
 def _load_optional(name: str, loader, disabled_reason: str | None = None):
-    """Shared best-effort loader for every Tier-2 component: disabled ->
-    None with a log line; load failure -> None with a warning, never a
-    crash. Mirrors the primary-model fallback pattern used throughout."""
+    """Load an optional component without making startup depend on it."""
     if disabled_reason:
         logger.info(f"{name}_disabled", extra={"reason": disabled_reason})
         return None
@@ -67,8 +62,8 @@ async def lifespan(app: FastAPI):
 
     primary = None
     try:
-        # Imported lazily so a missing/broken torch+transformers install
-        # can never crash the service -- it just runs fallback-only.
+        # Keep heavy ML imports out of module import time and fall back cleanly
+        # if this environment cannot load the transformer stack.
         from app.inference.wav2vec2_model import Wav2Vec2AgeGenderModel
 
         primary = Wav2Vec2AgeGenderModel(settings.model_name, device=settings.device)
@@ -150,11 +145,10 @@ if settings.enable_metrics:
 @app.post("/analyze", response_model=AnalyzeResponse)
 async def analyze(request: Request):
     """
-    Accepts EITHER:
-      * multipart/form-data with a `file` field (+ optional `contact_id`), or
-      * a raw audio byte stream as the request body (any codec ffmpeg can
-        decode), with an optional contact id via the `X-Contact-Id` header
-        or a `?contact_id=` query param.
+    Accept either multipart audio or a raw audio request body.
+
+    Multipart requests may include `file` and `contact_id`. Raw requests
+    can pass the contact id through `X-Contact-Id` or `?contact_id=`.
     """
     t_start = time.perf_counter()
     content_type = request.headers.get("content-type", "")
@@ -188,8 +182,7 @@ async def analyze(request: Request):
         del raw  # drop the uploaded bytes as soon as we no longer need them
 
     assert pipeline is not None
-    # CPU-bound inference runs in a thread so it never blocks the event
-    # loop from serving other concurrent calls.
+    # Inference is CPU-heavy, so run it off the event loop.
     result, quality, model_ms, used_model, qmetrics = await run_in_threadpool(
         pipeline.run, audio, settings.sample_rate
     )
@@ -226,16 +219,10 @@ async def analyze(request: Request):
 @app.websocket("/ws/analyze")
 async def ws_analyze(websocket: WebSocket):
     """
-    Streaming counterpart to /analyze. Query params:
-      encoding    "pcm_s16le" (default) or "mulaw"
-      sample_rate source sample rate of the incoming frames (default 8000,
-                  typical for telephony)
-      contact_id  optional; a UUID is generated if omitted
+    Streaming version of /analyze for raw PCM or mu-law frames.
 
-    Client sends raw binary audio frames. Once ~target_duration_sec of
-    audio has buffered, a prediction is sent back as JSON and the buffer
-    resets for the next window. Sending the text message "END" flushes
-    any partial buffer and closes the exchange.
+    The server emits one JSON prediction per buffered window. Sending
+    "END" flushes any remaining audio and closes the exchange.
     """
     await websocket.accept()
     contact_id = websocket.query_params.get("contact_id") or str(uuid.uuid4())

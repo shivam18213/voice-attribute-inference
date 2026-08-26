@@ -1,18 +1,8 @@
-"""
-Primary attribute model: audeering/wav2vec2-large-robust-24-ft-age-gender.
+"""Primary Wav2Vec2 age/gender model wrapper.
 
-Jointly fine-tuned for speech age regression + 3-way gender classification
-on aGender, Mozilla Common Voice, TIMIT and VoxCeleb2 (arXiv:2306.16962).
-Outputs age in [0, 1] (scale by 100 for years) and gender class
-probabilities over [child, female, male] -- this exact label order and
-output tuple shape (hidden_states, age_logits, gender_probs) come from the
-model card's reference usage code; verify against the live card if
-`transformers` changes the wav2vec2 internals this subclasses.
-
-LICENSE NOTE: these weights are released under CC BY-NC-SA 4.0
-(non-commercial). Fine for evaluation/prototyping; a commercial
-deployment needs either a commercial license from audEERING or a
-model trained in-house / on permissively-licensed data. See README.
+The audEERING checkpoint returns age as a 0-1 value and gender
+probabilities over [child, female, male]. The weights are CC BY-NC-SA
+4.0, so the README calls out the commercial-use limitation.
 """
 from __future__ import annotations
 
@@ -32,8 +22,7 @@ GENDER_LABELS = ["child", "female", "male"]  # softmax index order per model car
 
 
 class ModelHead(nn.Module):
-    """Classification/regression head used for both the age and gender
-    outputs, mirroring the model card's reference implementation."""
+    """Small head used for both the age and gender outputs."""
 
     def __init__(self, config, num_labels: int):
         super().__init__()
@@ -49,9 +38,7 @@ class ModelHead(nn.Module):
 
 
 class AgeGenderModel(Wav2Vec2PreTrainedModel):
-    """Wav2Vec2 encoder + mean-pooling + two heads. Structure (attribute
-    names `wav2vec2`, `age`, `gender`) must match the checkpoint's
-    state dict for `from_pretrained` to load weights correctly."""
+    """Wav2Vec2 encoder plus the two checkpoint-compatible heads."""
 
     def __init__(self, config):
         super().__init__(config)
@@ -70,12 +57,7 @@ class AgeGenderModel(Wav2Vec2PreTrainedModel):
 
 
 def _age_value_to_bracket(age_years: float) -> tuple[str, float]:
-    """Map a continuous age estimate to one of the contract's brackets.
-    Returns (bracket_label, distance_to_nearest_bracket_boundary) -- the
-    distance is used as a (heuristic, not calibrated) confidence signal:
-    estimates near a boundary are inherently less trustworthy as a
-    *bracket* call even if the underlying regression is accurate.
-    """
+    """Return the contract bracket and distance from its nearest edge."""
     for lo, hi, label in AGE_BRACKETS:
         if lo <= age_years <= hi:
             return label, min(abs(age_years - lo), abs(age_years - hi))
@@ -85,10 +67,7 @@ def _age_value_to_bracket(age_years: float) -> tuple[str, float]:
 
 
 class Wav2Vec2AgeGenderModel:
-    """Service-facing wrapper: loads the checkpoint once, exposes
-    `.predict(audio, sample_rate) -> dict` matching the pipeline's
-    expected shape (see inference/heuristic_model.py for the fallback
-    with the same interface)."""
+    """Load the checkpoint once and expose the pipeline's predict shape."""
 
     def __init__(self, model_name: str, device: str = "auto"):
         self.device = torch.device(resolve_device(device))
@@ -109,14 +88,11 @@ class Wav2Vec2AgeGenderModel:
         gender_raw = GENDER_LABELS[gender_idx]
         gender_conf = float(gender_probs_np[gender_idx])
 
-        # The API contract has no "child" category; map it to unknown
-        # rather than force it into an adult bucket.
+        # The API contract has no child category, so keep that honest.
         gender_label = "unknown" if gender_raw == "child" else gender_raw
 
         age_bracket, boundary_dist = _age_value_to_bracket(age_years)
-        # Heuristic confidence: farther from a bracket edge -> more
-        # confident the *bracket* call is right. This is a derived proxy,
-        # not a calibrated probability -- documented in the README.
+        # Farther from a bracket edge usually means a safer bracket call.
         age_conf = float(np.clip(0.5 + boundary_dist / 40.0, 0.3, 0.95))
 
         return {

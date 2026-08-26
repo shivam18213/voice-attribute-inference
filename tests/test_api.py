@@ -1,10 +1,4 @@
-"""
-Exercises the full HTTP surface via FastAPI's TestClient. Uses the
-heuristic model (fast, no network) as the pipeline's only model so this
-suite runs identically offline and in CI -- it validates the API
-contract and error handling, not model accuracy (see
-test_wav2vec2_architecture.py for that).
-"""
+"""API contract tests using the fast local fallback model."""
 from __future__ import annotations
 
 import io
@@ -19,8 +13,7 @@ from app.inference.pipeline import InferencePipeline
 
 
 def _client_with_heuristic_pipeline() -> TestClient:
-    # Bypass the real lifespan (which tries to load the big model) and
-    # inject a deterministic, fast pipeline instead.
+    # Keep these tests offline and focused on the API contract.
     main_module.pipeline = InferencePipeline(primary_model=None, fallback_model=HeuristicAttributeModel())
     return TestClient(main_module.app)
 
